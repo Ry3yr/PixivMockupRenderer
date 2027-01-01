@@ -1,0 +1,408 @@
+(Copy -n- paste txt from https://alcea-wisteria.de/artbackup/ )<br><hr>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pixiv IRL Filename Matcher</title>
+<style>
+  :root {
+    --bg: #1e1e1e; --panel: #2a2a2a; --border: #3a3a3a;
+    --text: #ddd; --muted: #999; --accent: #4CAF50; --warn: #e0a040; --auto: #8ac;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: monospace; background: var(--bg); color: var(--text); }
+  header { padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; font-weight: normal; }
+  .btn { padding: 6px 12px; background: #333; border: 1px solid var(--border); color: var(--text); cursor: pointer; border-radius: 4px; font-family: inherit; font-size: 13px; }
+  .btn:hover { background: #3d3d3d; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #111; font-weight: bold; }
+  .btn:disabled { opacity: 0.4; cursor: default; }
+  .file-input { display: none; }
+  #status { margin-left: auto; color: var(--muted); font-size: 12px; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 0; height: calc(100vh - 48px); }
+  .col { overflow: auto; border-right: 1px solid var(--border); }
+  .col:last-child { border-right: none; }
+  .col-header { position: sticky; top: 0; background: var(--panel); padding: 6px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); z-index: 2; }
+  .row { padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 12px; }
+  .row.active { background: #333; }
+  .row .id { color: var(--accent); }
+  .row .meta { color: var(--muted); margin-top: 2px; word-break: break-all; }
+  .row .tags { color: #aaa; margin-top: 2px; font-size: 11px; word-break: break-all; }
+  .row .irl { margin-top: 4px; color: var(--warn); }
+  .row .irl.auto { color: var(--auto); }
+  .row .irl.auto::before { content: "AUTO "; font-size: 10px; border: 1px solid var(--auto); padding: 0 3px; border-radius: 2px; margin-right: 4px; }
+  select, input[type=text] { background: #111; color: var(--text); border: 1px solid var(--border); padding: 3px 5px; font-family: inherit; font-size: 12px; width: 100%; border-radius: 3px; }
+  .candidate { padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
+  .candidate:hover { background: #333; }
+  .candidate .score { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .candidate.high .score { color: var(--accent); font-weight: bold; }
+  .controls { display: flex; gap: 6px; margin-top: 6px; }
+  .controls .btn { padding: 3px 8px; font-size: 11px; }
+  .empty { padding: 30px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pixiv → IRL filename matcher</h1>
+  <label class="btn">
+    1. Open CSV <input id="csvFile" type="file" accept=".csv,text/csv" class="file-input">
+  </label>
+  <label class="btn">
+    2. Open TXT (filenames) <input id="txtFile" type="file" accept=".txt,text/plain" class="file-input">
+  </label>
+  <button id="prevUnmatched" class="btn" disabled>◀ Prev unmatched</button>
+  <button id="nextUnmatched" class="btn" disabled>Next unmatched ▶</button>
+  <button id="downloadBtn" class="btn primary" disabled>Download CSV</button>
+  <span id="status">Load CSV and TXT to begin.</span>
+</header>
+
+<main>
+  <div class="col" id="csvCol">
+    <div class="col-header">CSV entries (click one)</div>
+    <div id="csvList" class="empty">No CSV loaded.</div>
+  </div>
+  <div class="col" id="matchCol">
+    <div class="col-header">Matches for selected entry</div>
+    <div id="matchList" class="empty">Select an entry on the left.</div>
+  </div>
+</main>
+
+<script>
+// ---------- state ----------
+let csvRows = [];
+let csvFields = [];
+let irlEntries = [];
+let selectedIdx = -1;
+const assignments = new Map();    // csvRow.id -> irl raw filename
+const autoAssigned = new Set();   // ids auto-prefilled
+
+const AUTO_THRESHOLD = 0.90;
+
+const $ = (sel) => document.querySelector(sel);
+
+// ---------- helpers ----------
+function normalize(s) {
+  return (s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function parseIrlFilename(line) {
+  const s = line.trim();
+  const m = s.match(/(\d{4}-\d{2}-\d{2})[_\-\s]+(.+?)(?:[_\-\s]+FIN)?\.(png|gif|jpg|jpeg|webp)$/i);
+  if (!m) return null;
+  return {
+    raw: s.replace(/^\[IMG\]\s*/i, ""),
+    date: m[1],
+    name: m[2],
+    normName: normalize(m[2]),
+  };
+}
+
+function similarity(a, b) {
+  a = normalize(a); b = normalize(b);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const bigrams = (s) => {
+    const out = new Set();
+    for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+    return out;
+  };
+  const A = bigrams(a), B = bigrams(b);
+  let inter = 0;
+  for (const x of A) if (B.has(x)) inter++;
+  return (2 * inter) / (A.size + B.size || 1);
+}
+
+function daysBetween(dateStrA, dateStrB) {
+  const a = new Date(dateStrA + "T00:00:00Z");
+  const b = new Date(dateStrB + "T00:00:00Z");
+  return Math.abs((a - b) / 86400000);
+}
+
+// ---------- CSV parse/serialize ----------
+function parseCSV(text) {
+  const rows = [];
+  let i = 0, field = "", row = [], inQuotes = false;
+  const pushField = () => { row.push(field); field = ""; };
+  const pushRow = () => { rows.push(row); row = []; };
+  while (i < text.length) {
+    const c = text[i];
+    if (inQuotes) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { field += '"'; i += 2; continue; }
+        inQuotes = false; i++; continue;
+      }
+      field += c; i++; continue;
+    }
+    if (c === '"') { inQuotes = true; i++; continue; }
+    if (c === ",") { pushField(); i++; continue; }
+    if (c === "\n") { pushField(); pushRow(); i++; continue; }
+    if (c === "\r") { i++; continue; }
+    field += c; i++;
+  }
+  if (field.length || row.length) { pushField(); pushRow(); }
+  return rows.filter(r => r.length > 1 || (r.length === 1 && r[0].trim() !== ""));
+}
+
+function serializeCSV(fields, rows) {
+  const esc = (v) => {
+    const s = String(v ?? "");
+    if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  };
+  const lines = [fields.map(esc).join(",")];
+  for (const r of rows) lines.push(fields.map(f => esc(r[f])).join(","));
+  return lines.join("\n") + "\n";
+}
+
+// ---------- ranking ----------
+function scoreCandidate(row, entry) {
+  const titleNorm = normalize(row.imagename);
+  const tagNorms = (row.tags || "").split(/;\s*/).map(normalize).filter(Boolean);
+
+  let nameSim = similarity(entry.normName, titleNorm);
+  for (const t of tagNorms) nameSim = Math.max(nameSim, similarity(entry.normName, t));
+
+  const rowDate = (row.publish_date || "").slice(0, 10);
+  let dateScore = 0, dd = 999;
+  if (rowDate) {
+    dd = daysBetween(rowDate, entry.date);
+    if (dd === 0) dateScore = 1.0;
+    else if (dd <= 1) dateScore = 0.8;
+    else if (dd <= 3) dateScore = 0.4;
+    else if (dd <= 7) dateScore = 0.1;
+  }
+  return { score: 0.6 * nameSim + 0.4 * dateScore, nameSim, dateScore, dd };
+}
+
+function rankCandidates(row) {
+  return irlEntries
+    .map(e => ({ entry: e, ...scoreCandidate(row, e) }))
+    .sort((a, b) => b.score - a.score);
+}
+
+// ---------- auto-prefill ----------
+function autoPrefill() {
+  autoAssigned.clear();
+  if (!irlEntries.length || !csvRows.length) return;
+  for (const row of csvRows) {
+    if (assignments.has(row.id)) continue;
+    const ranked = rankCandidates(row);
+    if (ranked.length && ranked[0].score >= AUTO_THRESHOLD) {
+      assignments.set(row.id, ranked[0].entry.raw);
+      autoAssigned.add(row.id);
+    }
+  }
+}
+
+// ---------- unmatched navigation ----------
+function isUnmatched(row) {
+  return !assignments.get(row.id);
+}
+
+function findNextUnmatched(fromIdx, direction) {
+  const n = csvRows.length;
+  if (!n) return -1;
+  for (let step = 1; step <= n; step++) {
+    const idx = ((fromIdx + direction * step) % n + n) % n;
+    if (isUnmatched(csvRows[idx])) return idx;
+  }
+  return -1;
+}
+
+function gotoUnmatched(direction) {
+  if (!csvRows.length) return;
+  const start = selectedIdx < 0 ? (direction > 0 ? -1 : 0) : selectedIdx;
+  const idx = findNextUnmatched(start, direction);
+  if (idx === -1) {
+    updateStatus("No unmatched entries left 🎉");
+    return;
+  }
+  selectedIdx = idx;
+  renderCsvList();
+  renderMatchList();
+  // scroll left column to selected row
+  const active = document.querySelector("#csvList .row.active");
+  if (active) active.scrollIntoView({ block: "center", behavior: "smooth" });
+}
+
+$("#nextUnmatched").addEventListener("click", () => gotoUnmatched(+1));
+$("#prevUnmatched").addEventListener("click", () => gotoUnmatched(-1));
+
+// ---------- file loading ----------
+$("#csvFile").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const raw = parseCSV(reader.result);
+    if (raw.length < 2) { alert("CSV looks empty"); return; }
+    csvFields = raw[0];
+    csvRows = raw.slice(1).map(r => {
+      const obj = {};
+      csvFields.forEach((f, idx) => obj[f] = r[idx] ?? "");
+      return obj;
+    });
+    assignments.clear();
+    autoAssigned.clear();
+    for (const row of csvRows) if (row.irl_filename) assignments.set(row.id, row.irl_filename);
+    selectedIdx = -1;
+    autoPrefill();
+    renderCsvList();
+    renderMatchList();
+    updateStatus();
+    $("#downloadBtn").disabled = csvRows.length === 0;
+    $("#nextUnmatched").disabled = csvRows.length === 0;
+    $("#prevUnmatched").disabled = csvRows.length === 0;
+  };
+  reader.readAsText(file, "utf-8");
+});
+
+$("#txtFile").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const lines = reader.result.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    irlEntries = [];
+    for (const l of lines) {
+      const p = parseIrlFilename(l);
+      if (p) irlEntries.push(p);
+    }
+    autoPrefill();
+    renderCsvList();
+    renderMatchList();
+    updateStatus();
+  };
+  reader.readAsText(file, "utf-8");
+});
+
+// ---------- rendering ----------
+function renderCsvList() {
+  const container = $("#csvList");
+  if (!csvRows.length) { container.className = "empty"; container.textContent = "No CSV loaded."; return; }
+  container.className = "";
+  container.innerHTML = "";
+  csvRows.forEach((row, idx) => {
+    const div = document.createElement("div");
+    div.className = "row" + (idx === selectedIdx ? " active" : "");
+    const assigned = assignments.get(row.id) || "";
+    const isAuto = autoAssigned.has(row.id);
+    div.innerHTML = `
+      <div><span class="id">${escapeHtml(row.id)}</span> — <strong>${escapeHtml(row.imagename || "")}</strong></div>
+      <div class="meta">${escapeHtml((row.publish_date || "").slice(0, 19).replace("T", " "))}</div>
+      <div class="tags">${escapeHtml(row.tags || "")}</div>
+      <div class="irl${isAuto ? " auto" : ""}">${assigned ? "→ " + escapeHtml(assigned) : "—"}</div>
+    `;
+    div.addEventListener("click", () => { selectedIdx = idx; renderCsvList(); renderMatchList(); });
+    container.appendChild(div);
+  });
+}
+
+function renderMatchList() {
+  const container = $("#matchList");
+  if (selectedIdx < 0 || !csvRows[selectedIdx]) {
+    container.className = "empty";
+    container.textContent = irlEntries.length ? "Select an entry on the left." : "Load TXT with filenames.";
+    return;
+  }
+  const row = csvRows[selectedIdx];
+  const assigned = assignments.get(row.id) || "";
+  const isAuto = autoAssigned.has(row.id);
+  const scored = rankCandidates(row);
+
+  container.className = "";
+  container.innerHTML = "";
+
+  const info = document.createElement("div");
+  info.className = "row";
+  info.innerHTML = `
+    <div><span class="id">${escapeHtml(row.id)}</span> — <strong>${escapeHtml(row.imagename || "")}</strong></div>
+    <div class="meta">${escapeHtml(row.publish_date || "")}</div>
+    <div class="tags">${escapeHtml(row.tags || "")}</div>
+    <div class="irl${isAuto ? " auto" : ""}">currently: ${assigned ? escapeHtml(assigned) : "(empty)"}</div>
+  `;
+  container.appendChild(info);
+
+  const manual = document.createElement("div");
+  manual.className = "row";
+  manual.innerHTML = `
+    <label style="font-size:11px;color:#999">Manual / custom filename:</label>
+    <input type="text" id="manualInput" placeholder="type or pick below" value="${escapeAttr(assigned)}">
+    <div class="controls">
+      <button class="btn" id="applyManual">Apply</button>
+      <button class="btn" id="clearManual">Clear</button>
+    </div>
+  `;
+  container.appendChild(manual);
+  manual.querySelector("#applyManual").addEventListener("click", () => {
+    const v = manual.querySelector("#manualInput").value.trim();
+    if (v) { assignments.set(row.id, v); autoAssigned.delete(row.id); }
+    else { assignments.delete(row.id); autoAssigned.delete(row.id); }
+    renderCsvList(); renderMatchList(); updateStatus();
+  });
+  manual.querySelector("#clearManual").addEventListener("click", () => {
+    assignments.delete(row.id); autoAssigned.delete(row.id);
+    renderCsvList(); renderMatchList(); updateStatus();
+  });
+
+  const list = document.createElement("div");
+  scored.slice(0, 50).forEach(({ entry, score, dd }) => {
+    const c = document.createElement("div");
+    c.className = "candidate" + (score >= AUTO_THRESHOLD ? " high" : "");
+    c.innerHTML = `
+      <div>
+        <div>${escapeHtml(entry.raw)}</div>
+        <div class="meta">date ${entry.date} (±${dd}d)</div>
+      </div>
+      <div class="score">${(score * 100).toFixed(0)}%</div>
+    `;
+    c.addEventListener("click", () => {
+      assignments.set(row.id, entry.raw);
+      autoAssigned.delete(row.id);
+      renderCsvList(); renderMatchList(); updateStatus();
+    });
+    list.appendChild(c);
+  });
+  if (!scored.length) {
+    const e = document.createElement("div");
+    e.className = "row";
+    e.textContent = "No IRL entries loaded (open TXT).";
+    list.appendChild(e);
+  }
+  container.appendChild(list);
+}
+
+function updateStatus(msg) {
+  const assigned = [...assignments.values()].filter(Boolean).length;
+  const auto = autoAssigned.size;
+  const total = csvRows.length;
+  const base = `CSV rows: ${total} · IRL entries: ${irlEntries.length} · assigned: ${assigned} (auto ${auto})`;
+  $("#status").textContent = msg ? `${msg} · ${base}` : base;
+}
+
+// ---------- download ----------
+$("#downloadBtn").addEventListener("click", () => {
+  if (!csvFields.includes("irl_filename")) csvFields.push("irl_filename");
+  const out = csvRows.map(r => {
+    const copy = { ...r };
+    copy.irl_filename = assignments.get(r.id) || r.irl_filename || "";
+    return copy;
+  });
+  const csvText = serializeCSV(csvFields, out);
+  const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "pixiv_matched.csv";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+});
+
+// ---------- utils ----------
+function escapeHtml(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function escapeAttr(s) { return escapeHtml(s).replace(/"/g, "&quot;"); }
+</script>
+</body>
+</html>
